@@ -1,0 +1,393 @@
+openapi: 3.1.0
+info:
+  title: Accounting in the shared app
+  version: 2.1.0
+  summary: Accounting approves each payment; every approved order gets one invoice and goes to Logistics.
+  description: |
+    Storefront owns checkout and orders and saves each order with its Payment in status
+    PENDING. Accounting reviews and approves the payment (agreed with Storefront on PR #65):
+    approving sets the Payment to CONFIRMED and writes the invoice (shared tables Invoice
+    and InvoiceLine) in one transaction; only then is the order released to Logistics:
+    Accounting requests the shipment (Logistics POST /shipments, agreed in session 7).
+    Rejecting sets the Payment to FAILED; the order gets no invoice and no shipment.
+    Storefront creates no invoice.
+
+    The invoice workspace also invoices any order whose payment is already CONFIRMED but
+    has no invoice (safety net). The HTTP routes below need a signed-in account with Admin
+    & Identity's `invoices:read` (GET) or `invoices:write` (POST); the `accountant` role
+    has both.
+
+    Rules: money is int cents with VAT included. The invoice is the binding tax document:
+    VAT per line on the line total after its stored discount (OrderDiscountAllocation),
+    gross x rate / (100 % + rate), rounded half up; shipping is its own line at 19 %;
+    totals are the sums of the lines and must equal Order.grandTotalMinor, the amount paid.
+    Invoice number: INV- plus the order number (O-123456 -> INV-123456).
+
+    Changelog:
+    - 2.1.0 (week 9, additions only): payment approval. New `GET /payments` (orders
+      waiting for approval), `POST /payments/{orderId}/approve` (CONFIRMED + invoice, then
+      the shipment request to Logistics) and `POST /payments/{orderId}/reject` (FAILED).
+    - 2.0.0 (week 9): invoices live in the shared database. POST /invoices takes only
+      `{ orderId }` and reads the stored order (breaking: 1.0.0 took the whole paid order,
+      no team had used it). Invoice IDs are invoice numbers. New `POST /reset` for tests.
+      Responses carry `checkoutVatMinor`; seller payouts are gone until the shared schema
+      stores commission.
+    - 1.0.0 (week 8): first version, backed by the Accounting service.
+servers:
+  - url: http://localhost:3000
+    description: The shared Next.js app, local
+security:
+  - shopSession: []
+tags:
+  - name: payments
+  - name: invoices
+  - name: system
+paths:
+  /api/v1/accounting/payments:
+    get:
+      tags: [payments]
+      operationId: listPaymentsToApprove
+      summary: Orders whose payment waits for Accounting's approval (PENDING, no invoice)
+      responses:
+        "200":
+          description: Oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/PaymentToApprove" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/accounting/payments/{orderId}/approve:
+    post:
+      tags: [payments]
+      operationId: approvePayment
+      summary: Approve the payment, write the invoice, release the order to Logistics (steps f, g, k)
+      description: |
+        Checks that the pending payment equals Order.grandTotalMinor and that the stored
+        amounts give a valid invoice; then sets the Payment to CONFIRMED and writes the
+        invoice in one transaction, then requests the shipment from Logistics. The shipment
+        outcome never undoes the approval. Repeating the call for an approved order returns
+        its invoice (200) and only retries the shipment.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "201":
+          description: Payment approved and invoice written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalEnvelope" }
+        "200":
+          description: The payment was already approved; the invoice is returned.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalEnvelope" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/accounting/payments/{orderId}/reject:
+    post:
+      tags: [payments]
+      operationId: rejectPayment
+      summary: Reject the payment (FAILED); no invoice, no shipment
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "200":
+          description: Payment rejected.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [orderId]
+                    properties:
+                      orderId: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/accounting/invoices:
+    post:
+      tags: [invoices]
+      operationId: invoiceOrder
+      summary: Create the invoice of one paid order (story steps f, k)
+      description: |
+        Reads the order, its discount allocations and payments from the shared database
+        and writes Invoice + InvoiceLine in one transaction. Nothing is written on any error.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [orderId]
+              properties:
+                orderId:
+                  {
+                    type: string,
+                    minLength: 1,
+                    maxLength: 64,
+                    examples: [O-123456],
+                  }
+      responses:
+        "201":
+          description: Invoice created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvoiceEnvelope" }
+        "200":
+          description: The order already had its invoice; it is returned unchanged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvoiceEnvelope" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [invoices]
+      operationId: listInvoices
+      summary: List invoices; filter by order, customer or payment status (step o, CRM)
+      parameters:
+        - name: orderId
+          in: query
+          schema: { type: string, maxLength: 64 }
+          description: The order's invoice; an empty list means the order has none (step l).
+        - name: customerId
+          in: query
+          schema: { type: string, maxLength: 64 }
+        - name: paymentStatus
+          in: query
+          schema: { $ref: "#/components/schemas/PaymentStatus" }
+      responses:
+        "200":
+          description: Invoice summaries, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/InvoiceSummary" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/accounting/invoices/{invoiceId}:
+    get:
+      tags: [invoices]
+      operationId: getInvoice
+      summary: One invoice with lines, payments and shipment status
+      parameters:
+        - name: invoiceId
+          in: path
+          required: true
+          description: The invoice number.
+          schema: { type: string, pattern: "^INV-.+$" }
+          example: INV-123456
+      responses:
+        "200":
+          description: The invoice.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvoiceEnvelope" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/accounting/reset:
+    post:
+      tags: [system]
+      operationId: resetAccounting
+      summary: Delete every invoice (test environments only)
+      description: |
+        Exists only with ENABLE_TEST_RESET=true (the same switch as Admin & Identity's reset)
+        and never in production; elsewhere 404. Deletes only Accounting's tables.
+      security: []
+      responses:
+        "200":
+          description: Invoices deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [deletedInvoices]
+                    properties:
+                      deletedInvoices: { type: integer, minimum: 0 }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+components:
+  parameters:
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      description: The shop's order ID (Order.id).
+      schema: { type: string, minLength: 1, maxLength: 64 }
+      example: O-123456
+  securitySchemes:
+    shopSession:
+      type: apiKey
+      in: cookie
+      name: better-auth.session_token
+      description: The shared Better Auth session of an account with `invoices:read` / `invoices:write`.
+  responses:
+    Error:
+      description: |
+        The shared error envelope. Codes: `VALIDATION_ERROR` (422), `INVALID_ORDER`,
+        `DISCOUNT_NOT_ALLOCATED`, `TOTAL_MISMATCH` (422, nothing written), `NOT_PAID` (409),
+        `NO_PENDING_PAYMENT` (409), `AMOUNT_MISMATCH` (422),
+        `NOT_FOUND` (404), `UNAUTHENTICATED` (401), `FORBIDDEN` (403),
+        `IDENTITY_UNAVAILABLE` or `ACCOUNTING_UNAVAILABLE` (503).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  fieldErrors:
+                    type: object
+                    additionalProperties:
+                      type: array
+                      items: { type: string }
+  schemas:
+    PaymentToApprove:
+      type: object
+      properties:
+        orderId: { type: string }
+        customerId: { type: string }
+        placedAt: { type: string, format: date-time }
+        currency: { type: string }
+        grandTotalMinor: { type: integer }
+        paymentId: { type: string }
+        amountMinor: { type: integer }
+        provider: { type: string }
+        providerReference: { type: [string, "null"] }
+    ShipmentOutcome:
+      type: object
+      required: [kind]
+      description: What Logistics answered to the shipment request.
+      properties:
+        kind:
+          {
+            type: string,
+            enum: [created, exists, no_address, rejected, unavailable],
+          }
+        shipmentId: { type: [string, "null"] }
+        message: { type: string }
+    ApprovalEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [invoice, approved, shipment]
+          properties:
+            invoice: { $ref: "#/components/schemas/Invoice" }
+            approved: { type: boolean }
+            shipment: { $ref: "#/components/schemas/ShipmentOutcome" }
+    PaymentStatus:
+      type: string
+      enum: [open, paid, refunded]
+    InvoiceLine:
+      type: object
+      properties:
+        lineNumber: { type: integer }
+        orderLineId:
+          {
+            type: [string, "null"],
+            description: "`OrderLine.id`; null for the shipping line.",
+          }
+        description: { type: string }
+        quantity: { type: integer }
+        unitPriceMinor: { type: [integer, "null"] }
+        discountMinor: { type: integer }
+        netMinor: { type: integer }
+        vatRatePercent: { type: number, examples: [19, 7] }
+        vatMinor: { type: integer }
+        grossMinor: { type: integer }
+    Invoice:
+      type: object
+      properties:
+        invoiceId:
+          {
+            type: string,
+            examples: [INV-123456],
+            description: "`Invoice.number`.",
+          }
+        orderId: { type: string }
+        customerId: { type: string }
+        currency: { type: string }
+        issuedAt: { type: string, format: date-time }
+        netTotalMinor: { type: integer }
+        vatTotalMinor: { type: integer }
+        grossTotalMinor: { type: integer }
+        discountTotalMinor: { type: integer }
+        checkoutVatMinor:
+          type: integer
+          description: "`Order.taxTotalMinor` as checkout stored it; shown when it differs from the invoice's VAT."
+        paymentStatus: { $ref: "#/components/schemas/PaymentStatus" }
+        shipmentStatus:
+          {
+            type: [string, "null"],
+            description: Logistics' shipment status,
+            null without a shipment.,
+          }
+        shipmentId: { type: [string, "null"] }
+        lines:
+          type: array
+          items: { $ref: "#/components/schemas/InvoiceLine" }
+        payments:
+          type: array
+          items:
+            type: object
+            properties:
+              paymentId: { type: string }
+              amountMinor: { type: integer }
+              provider: { type: string }
+              providerReference: { type: [string, "null"] }
+              confirmedAt: { type: [string, "null"] }
+    InvoiceEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data: { $ref: "#/components/schemas/Invoice" }
+    InvoiceSummary:
+      type: object
+      properties:
+        invoiceId: { type: string }
+        orderId: { type: string }
+        customerId: { type: string }
+        currency: { type: string }
+        issuedAt: { type: string, format: date-time }
+        grossTotalMinor: { type: integer }
+        paymentStatus: { $ref: "#/components/schemas/PaymentStatus" }
